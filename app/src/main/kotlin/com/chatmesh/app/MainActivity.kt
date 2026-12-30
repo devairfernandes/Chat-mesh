@@ -63,6 +63,8 @@ private fun ChatMeshNavRoot(
     val identity by container.deviceIdentity.collectAsState(initial = null)
     val conversations by container.conversations.collectAsState(initial = emptyList())
     val settings by container.settings.collectAsState(initial = MeshSettings())
+    val directoryUsers by container.directoryUsers.collectAsState(initial = emptyList())
+    val isLoadingDirectory by container.isLoadingDirectory.collectAsState(initial = false)
 
     val startDestination = remember {
         if (initialLoggedIn) Routes.CONVERSATIONS else Routes.LOGIN
@@ -99,6 +101,11 @@ private fun ChatMeshNavRoot(
             ConversationsScreen(
                 currentHandle = identity?.handle.orEmpty(),
                 conversations = conversations,
+                directoryUsers = directoryUsers,
+                isLoadingDirectory = isLoadingDirectory,
+                onRefreshDirectory = {
+                    scope.launch { container.refreshDirectory() }
+                },
                 onConversationClick = { conversationId ->
                     navController.navigate(Routes.chat(conversationId))
                 },

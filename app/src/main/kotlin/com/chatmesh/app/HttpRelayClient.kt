@@ -51,6 +51,32 @@ class HttpRelayClient(
     override suspend fun fetchPublicKeyBundle(userId: String): Result<KeyBundle?> =
         lookupAccount(userId).map { it?.keyBundle }
 
+    suspend fun listAccounts(): Result<List<User>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val (code, resp) = request("GET", "/v1/accounts", null)
+                if (code !in 200..299) {
+                    error("Falha ao listar contas (HTTP $code): $resp")
+                }
+                val root = JSONObject(resp)
+                val arr = root.optJSONArray("accounts") ?: JSONArray()
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.getJSONObject(i)
+                        add(
+                            User(
+                                id = obj.getString("userId"),
+                                displayName = obj.getString("displayName"),
+                                handle = obj.getString("handle"),
+                                publicKeyFingerprint = obj.optString("publicKeyFingerprint", ""),
+                                isOnline = true
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
     suspend fun lookupAccount(idOrHandle: String): Result<RemoteAccount?> =
         withContext(Dispatchers.IO) {
             runCatching {

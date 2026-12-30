@@ -12,6 +12,8 @@ import com.chatmesh.core.model.MessageStatus
 import com.chatmesh.core.model.User
 import com.chatmesh.core.storage.LocalStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import java.util.UUID
 
@@ -28,8 +30,27 @@ class AppContainer(
     val conversations: Flow<List<Conversation>> = localStore.conversations
     val settings: Flow<MeshSettings> = localStore.settings
 
+    private val _directoryUsers = MutableStateFlow<List<User>>(emptyList())
+    val directoryUsers: Flow<List<User>> = _directoryUsers.asStateFlow()
+
+    private val _isLoadingDirectory = MutableStateFlow(false)
+    val isLoadingDirectory: Flow<Boolean> = _isLoadingDirectory.asStateFlow()
+
     fun observeMessages(conversationId: String): Flow<List<Message>> =
         localStore.observeMessages(conversationId)
+
+    suspend fun refreshDirectory() {
+        val myId = localStore.deviceIdentity.first()?.userId
+        _isLoadingDirectory.value = true
+        try {
+            val users = relayClient.listAccounts().getOrDefault(emptyList())
+            _directoryUsers.value = users
+                .filter { it.id != myId }
+                .sortedBy { it.displayName.lowercase() }
+        } finally {
+            _isLoadingDirectory.value = false
+        }
+    }
 
     suspend fun registerDevice(displayName: String, handle: String) {
         val cleanHandle = handle.trim().lowercase().removePrefix("@")
