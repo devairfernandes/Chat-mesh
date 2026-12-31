@@ -33,7 +33,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            ChatMeshTheme {
+            ChatMeshTheme(dynamicColor = false) {
                 ChatMeshNavRoot(
                     container = appContainer,
                     initialLoggedIn = localStore.currentIdentitySnapshot != null
@@ -71,12 +71,11 @@ private fun ChatMeshNavRoot(
     }
 
     LaunchedEffect(identity?.userId) {
-        if (identity != null) {
-            container.ensureRegisteredOnRelay()
-            while (true) {
-                container.syncIncomingMessages()
-                delay(4_000L)
-            }
+        val myUserId = identity?.userId ?: return@LaunchedEffect
+        container.ensureRegisteredOnRelay()
+        container.syncIncomingMessages()
+        container.relayClient.observeIncomingEvents(myUserId) {
+            container.syncIncomingMessages()
         }
     }
 
@@ -128,6 +127,10 @@ private fun ChatMeshNavRoot(
             val conversationId = backStackEntry.arguments?.getString("conversationId").orEmpty()
             val conversation = conversations.firstOrNull { it.id == conversationId }
             val messages by container.observeMessages(conversationId).collectAsState(initial = emptyList())
+
+            LaunchedEffect(conversationId, messages.size) {
+                container.markConversationRead(conversationId)
+            }
 
             ChatScreen(
                 peerName = conversation?.peer?.displayName ?: "Conversa",

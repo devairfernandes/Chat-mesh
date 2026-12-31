@@ -78,11 +78,19 @@ class SharedPreferencesLocalStore(context: Context) : LocalStore {
         queueMutex.withLock { outgoingQueue.clear() }
         prefs.edit()
             .remove(KEY_IDENTITY)
+            .remove(KEY_PRIVATE_KEY)
             .remove(KEY_CONVERSATIONS)
             .remove(KEY_MESSAGES)
             .remove(KEY_OUTGOING_QUEUE)
             .apply()
     }
+
+    fun savePrivateKey(privateKeyPkcs8Base64: String) {
+        prefs.edit().putString(KEY_PRIVATE_KEY, privateKeyPkcs8Base64).apply()
+    }
+
+    fun loadPrivateKey(): String? =
+        prefs.getString(KEY_PRIVATE_KEY, null)?.takeIf { it.isNotBlank() }
 
     override suspend fun upsertConversation(conversation: Conversation) {
         val updated = _conversations.updateAndGetList { current ->
@@ -373,6 +381,7 @@ class SharedPreferencesLocalStore(context: Context) : LocalStore {
     companion object {
         private const val PREFS_NAME = "chatmesh_local_store"
         private const val KEY_IDENTITY = "device_identity"
+        private const val KEY_PRIVATE_KEY = "device_private_key_pkcs8"
         private const val KEY_CONVERSATIONS = "conversations"
         private const val KEY_MESSAGES = "messages"
         private const val KEY_OUTGOING_QUEUE = "outgoing_queue"

@@ -156,8 +156,8 @@ fun LoginScreen(
                     )
                     Spacer(modifier = Modifier.width(10.dp))
                     Text(
-                        text = "MVP: o servidor atua apenas como fila temporária de conteúdo cifrado. " +
-                            "No protótipo atual, a camada de criptografia usa um adaptador placeholder.",
+                        text = "Criptografia ponta a ponta ativa (ECDH P-256 + HKDF-SHA256 + AES-256-GCM). " +
+                            "A chave privada nunca sai deste aparelho e o relay exige assinatura ECDSA.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

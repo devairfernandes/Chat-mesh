@@ -138,7 +138,7 @@ fun ChatScreen(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "As mensagens são preparadas para entrega cifrada no relay temporário.",
+                                text = "Mensagens cifradas ponta a ponta (AES-256-GCM). O servidor não lê o conteúdo.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

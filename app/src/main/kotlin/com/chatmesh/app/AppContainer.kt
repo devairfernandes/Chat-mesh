@@ -1,8 +1,7 @@
 package com.chatmesh.app
 
-import com.chatmesh.core.crypto.CryptoEngine
+import com.chatmesh.core.crypto.E2eeCryptoEngine
 import com.chatmesh.core.crypto.EncryptedPayload
-import com.chatmesh.core.crypto.PlaceholderCryptoEngine
 import com.chatmesh.core.model.Conversation
 import com.chatmesh.core.model.DeviceIdentity
 import com.chatmesh.core.model.EncryptedEnvelope
@@ -10,7 +9,6 @@ import com.chatmesh.core.model.MeshSettings
 import com.chatmesh.core.model.Message
 import com.chatmesh.core.model.MessageStatus
 import com.chatmesh.core.model.User
-import com.chatmesh.core.storage.LocalStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -18,13 +16,13 @@ import kotlinx.coroutines.flow.first
 import java.util.UUID
 
 /**
- * Container manual simples de dependências conectado ao relay real
- * em https://relay.sentineldns.net.
+ * Container manual de dependências usando E2EE real (ECDH P-256 + HKDF-SHA256 + AES-256-GCM)
+ * e autenticação ECDSA no relay em https://relay.sentineldns.net.
  */
 class AppContainer(
-    val cryptoEngine: CryptoEngine = PlaceholderCryptoEngine(),
+    val cryptoEngine: E2eeCryptoEngine = E2eeCryptoEngine(),
     val relayClient: HttpRelayClient = HttpRelayClient(),
-    val localStore: LocalStore
+    val localStore: SharedPreferencesLocalStore
 ) {
     val deviceIdentity: Flow<DeviceIdentity?> = localStore.deviceIdentity
     val conversations: Flow<List<Conversation>> = localStore.conversations
@@ -35,6 +33,23 @@ class AppContainer(
 
     private val _isLoadingDirectory = MutableStateFlow(false)
     val isLoadingDirectory: Flow<Boolean> = _isLoadingDirectory.asStateFlow()
+
+    init {
+        val existingIdentity = localStore.currentIdentitySnapshot
+        val existingPrivateKey = localStore.loadPrivateKey()
+        if (existingIdentity != null && existingPrivateKey != null) {
+            runCatching {
+                cryptoEngine.importPrivateKey(existingIdentity.userId, existingPrivateKey)
+                bindRelayAuth(existingIdentity.userId)
+            }
+        }
+    }
+
+    private fun bindRelayAuth(userId: String) {
+        relayClient.configureAuth(userId) { method, path, ts, body ->
+            cryptoEngine.signRelayRequest(userId, method, path, ts, body)
+        }
+    }
 
     fun observeMessages(conversationId: String): Flow<List<Message>> =
         localStore.observeMessages(conversationId)
@@ -62,7 +77,9 @@ class AppContainer(
             displayName = displayName.trim(),
             handle = cleanHandle
         )
+        localStore.savePrivateKey(cryptoEngine.exportPrivateKeyPkcs8Base64(userId))
         localStore.saveDeviceIdentity(identity)
+        bindRelayAuth(userId)
 
         val user = User(
             id = userId,
@@ -76,7 +93,23 @@ class AppContainer(
     }
 
     suspend fun ensureRegisteredOnRelay() {
-        val identity = localStore.deviceIdentity.first() ?: return
+        var identity = localStore.deviceIdentity.first() ?: return
+        val savedKey = localStore.loadPrivateKey()
+
+        // Migração automática caso o aparelho tivesse uma identidade antiga do placeholder (sem chave privada real)
+        if (savedKey == null || runCatching { cryptoEngine.importPrivateKey(identity.userId, savedKey) }.isFailure) {
+            val upgraded = cryptoEngine.createDeviceIdentity(
+                userId = identity.userId,
+                deviceId = identity.deviceId,
+                displayName = identity.displayName,
+                handle = identity.handle
+            )
+            localStore.savePrivateKey(cryptoEngine.exportPrivateKeyPkcs8Base64(upgraded.userId))
+            localStore.saveDeviceIdentity(upgraded)
+            identity = upgraded
+        }
+
+        bindRelayAuth(identity.userId)
         val user = User(
             id = identity.userId,
             displayName = identity.displayName,
@@ -122,7 +155,6 @@ class AppContainer(
         val conversation = localStore.conversations.first().firstOrNull { it.id == conversationId } ?: return
         val settings = localStore.settings.first()
 
-        // Se o contato ainda não estava resolvido no relay, tenta buscar agora pelo @handle
         val remotePeer = relayClient.lookupAccount(conversation.peer.handle).getOrNull()
         val effectivePeer = remotePeer?.user ?: conversation.peer
         if (remotePeer != null && effectivePeer.id != conversation.peer.id) {
@@ -144,11 +176,23 @@ class AppContainer(
         localStore.saveMessage(message)
 
         val recipientKey = remotePeer?.keyBundle?.identityPublicKeyBase64.orEmpty()
-        val payload = cryptoEngine.encrypt(
-            senderIdentity = identity,
-            recipientPublicKeyBase64 = recipientKey,
-            plaintext = plaintext
-        )
+        if (recipientKey.isBlank()) {
+            localStore.updateMessageStatus(messageId, MessageStatus.FAILED)
+            return
+        }
+
+        val payload = runCatching {
+            cryptoEngine.encrypt(
+                senderIdentity = identity,
+                recipientPublicKeyBase64 = recipientKey,
+                plaintext = plaintext
+            )
+        }.getOrNull()
+
+        if (payload == null) {
+            localStore.updateMessageStatus(messageId, MessageStatus.FAILED)
+            return
+        }
 
         val envelope = EncryptedEnvelope(
             envelopeId = "env-${UUID.randomUUID()}",
@@ -172,6 +216,13 @@ class AppContainer(
         }
     }
 
+    suspend fun markConversationRead(conversationId: String) {
+        val conversation = localStore.conversations.first().firstOrNull { it.id == conversationId } ?: return
+        if (conversation.unreadCount != 0) {
+            localStore.upsertConversation(conversation.copy(unreadCount = 0))
+        }
+    }
+
     suspend fun syncIncomingMessages() {
         val identity = localStore.deviceIdentity.first() ?: return
         val pending = relayClient.fetchPendingEnvelopes(identity.userId).getOrNull().orEmpty()
@@ -180,19 +231,24 @@ class AppContainer(
         val ackIds = mutableListOf<String>()
         for (envelope in pending) {
             val senderRemote = relayClient.lookupAccount(envelope.senderUserId).getOrNull()
-            val senderUser = senderRemote?.user ?: User(
-                id = envelope.senderUserId,
-                displayName = "Contato",
-                handle = envelope.senderUserId.take(10),
-                publicKeyFingerprint = "",
-                isOnline = true
-            )
-
-            val localConversation = localStore.conversations.first().firstOrNull {
-                it.peer.id == senderUser.id || it.peer.handle.equals(senderUser.handle, ignoreCase = true)
+            val allConversations = localStore.conversations.first()
+            val existingByIdOrHandle = allConversations.firstOrNull {
+                it.peer.id == envelope.senderUserId ||
+                    (senderRemote != null && it.peer.handle.equals(senderRemote.user.handle, ignoreCase = true)) ||
+                    (senderRemote != null && it.id == senderRemote.user.id)
             }
-            val conversationId = localConversation?.id ?: senderUser.id
-            if (localConversation == null) {
+            val senderUser = senderRemote?.user
+                ?: existingByIdOrHandle?.peer
+                ?: User(
+                    id = envelope.senderUserId,
+                    displayName = "Contato",
+                    handle = envelope.senderUserId.take(10),
+                    publicKeyFingerprint = "",
+                    isOnline = true
+                )
+
+            val conversationId = existingByIdOrHandle?.id ?: senderUser.id
+            if (existingByIdOrHandle == null) {
                 localStore.upsertConversation(
                     Conversation(
                         id = conversationId,
@@ -202,6 +258,8 @@ class AppContainer(
                         isEncrypted = true
                     )
                 )
+            } else if (existingByIdOrHandle.peer.displayName == "Contato" && senderRemote != null) {
+                localStore.upsertConversation(existingByIdOrHandle.copy(peer = senderRemote.user))
             }
 
             val decryptedBody = runCatching {
@@ -213,7 +271,7 @@ class AppContainer(
                         ciphertextBase64 = envelope.ciphertextBase64
                     )
                 )
-            }.getOrElse { "[Não foi possível decifrar]" }
+            }.getOrElse { "[Não foi possível decifrar — chave incompatível]" }
 
             localStore.saveMessage(
                 Message(
@@ -241,6 +299,7 @@ class AppContainer(
     }
 
     suspend fun resetIdentity() {
+        relayClient.clearAuth()
         localStore.clearDeviceIdentity()
     }
 }
