@@ -22,8 +22,14 @@ import java.util.UUID
 class AppContainer(
     val cryptoEngine: E2eeCryptoEngine = E2eeCryptoEngine(),
     val relayClient: HttpRelayClient = HttpRelayClient(),
-    val localStore: SharedPreferencesLocalStore
+    val localStore: SharedPreferencesLocalStore,
+    private val onIncomingMessageNotification: ((conversationId: String, senderName: String, preview: String) -> Unit)? = null
 ) {
+    @Volatile
+    var activeConversationId: String? = null
+
+    @Volatile
+    var isAppInForeground: Boolean = true
     val deviceIdentity: Flow<DeviceIdentity?> = localStore.deviceIdentity
     val conversations: Flow<List<Conversation>> = localStore.conversations
     val settings: Flow<MeshSettings> = localStore.settings
@@ -80,16 +86,8 @@ class AppContainer(
         localStore.savePrivateKey(cryptoEngine.exportPrivateKeyPkcs8Base64(userId))
         localStore.saveDeviceIdentity(identity)
         bindRelayAuth(userId)
-
-        val user = User(
-            id = userId,
-            displayName = identity.displayName,
-            handle = cleanHandle,
-            publicKeyFingerprint = identity.publicKeyFingerprint,
-            isOnline = true
-        )
-        val bundle = cryptoEngine.exportPublicKeyBundle(identity)
-        relayClient.registerAccount(user, bundle)
+        // Registro HTTP no relay acontece em background via ensureRegisteredOnRelay()
+        // assim que a tela de Conversas abre, sem travar o botão de entrar.
     }
 
     suspend fun ensureRegisteredOnRelay() {
@@ -161,8 +159,10 @@ class AppContainer(
             localStore.upsertConversation(conversation.copy(peer = effectivePeer))
         }
 
-        val messageId = "msg-${UUID.randomUUID()}"
+        val messageId = "env-${UUID.randomUUID()}"
         val now = System.currentTimeMillis()
+        val ttlSeconds = settings.disappearingMessagesSeconds
+        val localExpiresAt = if (ttlSeconds > 0) now + ttlSeconds * 1_000L else null
         val message = Message(
             id = messageId,
             conversationId = conversationId,
@@ -171,7 +171,8 @@ class AppContainer(
             body = plaintext,
             timestampMillis = now,
             status = MessageStatus.QUEUED,
-            isFromMe = true
+            isFromMe = true,
+            expiresAtMillis = localExpiresAt
         )
         localStore.saveMessage(message)
 
@@ -181,11 +182,18 @@ class AppContainer(
             return
         }
 
+        // O timer de autodestruição vai DENTRO do texto cifrado E2EE (o servidor não vê!)
+        val wirePlaintext = if (ttlSeconds > 0) {
+            "__CM_TTL__:$ttlSeconds:$plaintext"
+        } else {
+            plaintext
+        }
+
         val payload = runCatching {
             cryptoEngine.encrypt(
                 senderIdentity = identity,
                 recipientPublicKeyBase64 = recipientKey,
-                plaintext = plaintext
+                plaintext = wirePlaintext
             )
         }.getOrNull()
 
@@ -195,7 +203,7 @@ class AppContainer(
         }
 
         val envelope = EncryptedEnvelope(
-            envelopeId = "env-${UUID.randomUUID()}",
+            envelopeId = messageId,
             conversationId = conversationId,
             senderDeviceId = identity.deviceId,
             senderUserId = identity.userId,
@@ -262,7 +270,7 @@ class AppContainer(
                 localStore.upsertConversation(existingByIdOrHandle.copy(peer = senderRemote.user))
             }
 
-            val decryptedBody = runCatching {
+            val rawDecrypted = runCatching {
                 cryptoEngine.decrypt(
                     recipientIdentity = identity,
                     senderPublicKeyBase64 = senderRemote?.keyBundle?.identityPublicKeyBase64.orEmpty(),
@@ -273,6 +281,8 @@ class AppContainer(
                 )
             }.getOrElse { "[Não foi possível decifrar — chave incompatível]" }
 
+            val (decryptedBody, incomingExpiresAt) = parseIncomingTtl(rawDecrypted)
+
             localStore.saveMessage(
                 Message(
                     id = envelope.envelopeId,
@@ -282,9 +292,22 @@ class AppContainer(
                     body = decryptedBody,
                     timestampMillis = envelope.createdAtMillis,
                     status = MessageStatus.DELIVERED,
-                    isFromMe = false
+                    isFromMe = false,
+                    expiresAtMillis = incomingExpiresAt
                 )
             )
+            if (!isAppInForeground || activeConversationId != conversationId) {
+                val notifPreview = when {
+                    decryptedBody.startsWith("__CM_IMG__:") -> "📷 Enviou uma foto"
+                    decryptedBody.startsWith("__CM_AUD__:") -> "🎤 Enviou um áudio"
+                    else -> decryptedBody
+                }
+                onIncomingMessageNotification?.invoke(
+                    conversationId,
+                    senderUser.displayName,
+                    notifPreview
+                )
+            }
             ackIds.add(envelope.envelopeId)
         }
 
@@ -292,6 +315,29 @@ class AppContainer(
         if (settings.autoDeleteRelayAfterDelivery && ackIds.isNotEmpty()) {
             relayClient.acknowledgeDeliveredFor(identity.userId, ackIds)
         }
+    }
+
+    suspend fun markMessageDelivered(envelopeId: String) {
+        localStore.updateMessageStatus(envelopeId, MessageStatus.DELIVERED)
+    }
+
+    suspend fun deleteConversation(conversationId: String) {
+        localStore.deleteConversation(conversationId)
+    }
+
+    fun purgeExpiredMessages() {
+        localStore.purgeExpiredMessages()
+    }
+
+    private fun parseIncomingTtl(raw: String): Pair<String, Long?> {
+        if (!raw.startsWith("__CM_TTL__:")) return raw to null
+        val rest = raw.removePrefix("__CM_TTL__:")
+        val sep = rest.indexOf(':')
+        if (sep <= 0) return raw to null
+        val seconds = rest.substring(0, sep).toIntOrNull() ?: return raw to null
+        val body = rest.substring(sep + 1)
+        val expiresAt = if (seconds > 0) System.currentTimeMillis() + seconds * 1_000L else null
+        return body to expiresAt
     }
 
     suspend fun updateSettings(transform: (MeshSettings) -> MeshSettings) {

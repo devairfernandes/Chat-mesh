@@ -57,7 +57,8 @@ data class Message(
     val timestampMillis: Long,
     val status: MessageStatus = MessageStatus.QUEUED,
     val isFromMe: Boolean = false,
-    val viaMeshRelay: Boolean = false
+    val viaMeshRelay: Boolean = false,
+    val expiresAtMillis: Long? = null
 )
 
 /**
@@ -86,5 +87,6 @@ data class MeshSettings(
     val restrictOnLowBattery: Boolean = true,
     val enableNearbyMeshRelay: Boolean = false, // Fase 3: desabilitado por padrão
     val maxHopCount: Int = 2,
-    val messageTtlHours: Int = 24
+    val messageTtlHours: Int = 24,
+    val disappearingMessagesSeconds: Int = 0 // 0 = desligado
 )

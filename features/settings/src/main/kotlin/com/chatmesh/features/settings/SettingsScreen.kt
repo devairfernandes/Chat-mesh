@@ -1,6 +1,9 @@
 package com.chatmesh.features.settings
 
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -13,6 +16,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -100,6 +104,12 @@ fun SettingsScreen(
                     onUpdateSettings { it.copy(showReadReceipts = enabled) }
                 }
             )
+            DisappearingTimerSelector(
+                selectedSeconds = settings.disappearingMessagesSeconds,
+                onSelect = { seconds ->
+                    onUpdateSettings { it.copy(disappearingMessagesSeconds = seconds) }
+                }
+            )
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
             SectionHeader("Rede e bateria")
@@ -133,6 +143,46 @@ fun SettingsScreen(
             )
 
             Spacer(modifier = Modifier.height(24.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DisappearingTimerSelector(
+    selectedSeconds: Int,
+    onSelect: (Int) -> Unit
+) {
+    val options = listOf(
+        0 to "Desligado",
+        30 to "30s",
+        300 to "5 min",
+        3600 to "1h",
+        86400 to "24h"
+    )
+    Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
+        Text(
+            text = "Mensagens temporárias (autodestruição)",
+            style = MaterialTheme.typography.bodyLarge
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = "Apaga automaticamente mensagens enviadas e recebidas nos dois aparelhos após o tempo escolhido.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            options.forEach { (seconds, label) ->
+                FilterChip(
+                    selected = selectedSeconds == seconds,
+                    onClick = { onSelect(seconds) },
+                    label = { Text(label) }
+                )
+            }
         }
     }
 }

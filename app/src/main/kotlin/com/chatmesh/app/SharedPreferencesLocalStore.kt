@@ -100,6 +100,18 @@ class SharedPreferencesLocalStore(context: Context) : LocalStore {
         persistConversations(updated)
     }
 
+    suspend fun deleteConversation(conversationId: String) {
+        val updatedConvos = _conversations.updateAndGetList { list ->
+            list.filterNot { it.id == conversationId }
+        }
+        persistConversations(updatedConvos)
+
+        val updatedMessages = _messagesByConversation.updateAndGetMap { current ->
+            current - conversationId
+        }
+        persistMessages(updatedMessages)
+    }
+
     override suspend fun saveMessage(message: Message) {
         val updatedMessages = _messagesByConversation.updateAndGetMap { current ->
             val existing = current[message.conversationId].orEmpty().filterNot { it.id == message.id }
@@ -111,7 +123,7 @@ class SharedPreferencesLocalStore(context: Context) : LocalStore {
             list.map { convo ->
                 if (convo.id == message.conversationId) {
                     convo.copy(
-                        lastMessagePreview = message.body,
+                        lastMessagePreview = formatConversationPreview(message.body),
                         lastMessageTimestampMillis = message.timestampMillis,
                         unreadCount = if (message.isFromMe) 0 else convo.unreadCount + 1
                     )
@@ -248,7 +260,12 @@ class SharedPreferencesLocalStore(context: Context) : LocalStore {
                                 timestampMillis = obj.getLong("timestampMillis"),
                                 status = status,
                                 isFromMe = obj.optBoolean("isFromMe", false),
-                                viaMeshRelay = obj.optBoolean("viaMeshRelay", false)
+                                viaMeshRelay = obj.optBoolean("viaMeshRelay", false),
+                                expiresAtMillis = if (obj.has("expiresAtMillis") && !obj.isNull("expiresAtMillis")) {
+                                    obj.getLong("expiresAtMillis")
+                                } else {
+                                    null
+                                }
                             )
                         )
                     }
@@ -274,6 +291,9 @@ class SharedPreferencesLocalStore(context: Context) : LocalStore {
                     put("status", msg.status.name)
                     put("isFromMe", msg.isFromMe)
                     put("viaMeshRelay", msg.viaMeshRelay)
+                    if (msg.expiresAtMillis != null) {
+                        put("expiresAtMillis", msg.expiresAtMillis)
+                    }
                 }
                 arr.put(obj)
             }
@@ -327,6 +347,35 @@ class SharedPreferencesLocalStore(context: Context) : LocalStore {
         prefs.edit().putString(KEY_OUTGOING_QUEUE, arr.toString()).apply()
     }
 
+    fun purgeExpiredMessages(nowMillis: Long = System.currentTimeMillis()): Int {
+        var removedCount = 0
+        val updatedMap = _messagesByConversation.updateAndGetMap { current ->
+            current.mapValues { (_, messages) ->
+                val kept = messages.filter { msg ->
+                    val exp = msg.expiresAtMillis
+                    val expired = exp != null && exp <= nowMillis
+                    if (expired) removedCount++
+                    !expired
+                }
+                kept
+            }
+        }
+        if (removedCount > 0) {
+            persistMessages(updatedMap)
+            val updatedConvos = _conversations.updateAndGetList { list ->
+                list.map { convo ->
+                    val latest = updatedMap[convo.id].orEmpty().maxByOrNull { it.timestampMillis }
+                    convo.copy(
+                        lastMessagePreview = latest?.body?.let(::formatConversationPreview).orEmpty(),
+                        lastMessageTimestampMillis = latest?.timestampMillis ?: convo.lastMessageTimestampMillis
+                    )
+                }
+            }
+            persistConversations(updatedConvos)
+        }
+        return removedCount
+    }
+
     private fun loadSettings(): MeshSettings {
         val raw = prefs.getString(KEY_SETTINGS, null) ?: return MeshSettings()
         return runCatching {
@@ -338,7 +387,8 @@ class SharedPreferencesLocalStore(context: Context) : LocalStore {
                 restrictOnLowBattery = obj.optBoolean("restrictOnLowBattery", true),
                 enableNearbyMeshRelay = obj.optBoolean("enableNearbyMeshRelay", false),
                 maxHopCount = obj.optInt("maxHopCount", 2),
-                messageTtlHours = obj.optInt("messageTtlHours", 24)
+                messageTtlHours = obj.optInt("messageTtlHours", 24),
+                disappearingMessagesSeconds = obj.optInt("disappearingMessagesSeconds", 0)
             )
         }.getOrDefault(MeshSettings())
     }
@@ -352,6 +402,7 @@ class SharedPreferencesLocalStore(context: Context) : LocalStore {
             put("enableNearbyMeshRelay", settings.enableNearbyMeshRelay)
             put("maxHopCount", settings.maxHopCount)
             put("messageTtlHours", settings.messageTtlHours)
+            put("disappearingMessagesSeconds", settings.disappearingMessagesSeconds)
         }
         prefs.edit().putString(KEY_SETTINGS, obj.toString()).apply()
     }
@@ -376,6 +427,12 @@ class SharedPreferencesLocalStore(context: Context) : LocalStore {
             latest
         }
         return latest
+    }
+
+    private fun formatConversationPreview(body: String): String = when {
+        body.startsWith("__CM_IMG__:") -> "📷 Foto"
+        body.startsWith("__CM_AUD__:") -> "🎤 Mensagem de voz"
+        else -> body
     }
 
     companion object {

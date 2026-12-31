@@ -213,7 +213,8 @@ class HttpRelayClient(
      */
     suspend fun observeIncomingEvents(
         recipientUserId: String,
-        onEnvelopeAvailable: suspend () -> Unit
+        onEnvelopeAvailable: suspend () -> Unit,
+        onDeliveryReceipt: suspend (envelopeId: String) -> Unit = {}
     ) = withContext(Dispatchers.IO) {
         val encoded = URLEncoder.encode(recipientUserId, "UTF-8")
         val path = "/v1/delivery/stream"
@@ -236,8 +237,18 @@ class HttpRelayClient(
                             val line = reader.readLine() ?: break
                             when {
                                 line.startsWith("event:") -> currentEvent = line.removePrefix("event:").trim()
-                                line.startsWith("data:") && (currentEvent == "envelope" || currentEvent == "ready") -> {
-                                    onEnvelopeAvailable()
+                                line.startsWith("data:") -> {
+                                    val data = line.removePrefix("data:").trim()
+                                    if (currentEvent == "envelope" || currentEvent == "ready") {
+                                        onEnvelopeAvailable()
+                                    } else if (currentEvent == "receipt") {
+                                        val envId = runCatching {
+                                            JSONObject(data).optString("envelopeId", "")
+                                        }.getOrDefault("")
+                                        if (envId.isNotEmpty()) {
+                                            onDeliveryReceipt(envId)
+                                        }
+                                    }
                                 }
                                 line.isBlank() -> currentEvent = ""
                             }
@@ -280,8 +291,8 @@ class HttpRelayClient(
         val bodyStr = jsonBody.orEmpty()
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = method
-            connectTimeout = 8_000
-            readTimeout = 10_000
+            connectTimeout = 4_000
+            readTimeout = 5_000
             setRequestProperty("Accept", "application/json")
             if (authenticated) {
                 applyAuthHeaders(this, method, pathWithoutQuery, bodyStr)

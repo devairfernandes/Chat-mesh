@@ -8,7 +8,7 @@ const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || '0.0.0.0';
 const DATA_DIR = process.env.DATA_DIR || path.join(process.cwd(), 'data');
 const STORE_FILE = path.join(DATA_DIR, 'relay-store.json');
-const MAX_BODY_BYTES = 128 * 1024; // 128 KB (MVP texto cifrado)
+const MAX_BODY_BYTES = 256 * 1024; // 256 KB (texto + fotos/áudios leves cifrados)
 const DEFAULT_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 dias
 const MAX_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 dias
 const ACCOUNT_TTL_HOURS = Number(process.env.ACCOUNT_TTL_HOURS || 24);
@@ -104,6 +104,19 @@ function notifyRecipient(recipientUserId, envelopeId) {
   const clients = sseClients.get(recipientUserId);
   if (!clients || clients.size === 0) return;
   const payload = `event: envelope\ndata: ${JSON.stringify({ envelopeId, timestampMillis: Date.now() })}\n\n`;
+  for (const clientRes of clients) {
+    try {
+      clientRes.write(payload);
+    } catch {
+      clients.delete(clientRes);
+    }
+  }
+}
+
+function notifySenderReceipt(senderUserId, envelopeId) {
+  const clients = sseClients.get(senderUserId);
+  if (!clients || clients.size === 0) return;
+  const payload = `event: receipt\ndata: ${JSON.stringify({ envelopeId, status: 'DELIVERED', timestampMillis: Date.now() })}\n\n`;
   for (const clientRes of clients) {
     try {
       clientRes.write(payload);
@@ -499,14 +512,20 @@ const server = http.createServer(async (req, res) => {
       const effectiveOwner = recipientUserId || auth.userId;
       const idSet = new Set(envelopeIds);
 
+      const deliveredReceipts = [];
       const before = store.envelopes.length;
       store.envelopes = store.envelopes.filter((env) => {
         if (!idSet.has(env.envelopeId)) return true;
         if (effectiveOwner && env.recipientUserId !== effectiveOwner) return true;
+        deliveredReceipts.push({ senderUserId: env.senderUserId, envelopeId: env.envelopeId });
         return false;
       });
       const removed = before - store.envelopes.length;
       if (removed > 0) saveStore();
+
+      for (const receipt of deliveredReceipts) {
+        notifySenderReceipt(receipt.senderUserId, receipt.envelopeId);
+      }
 
       return sendJson(res, 200, { removed });
     }
