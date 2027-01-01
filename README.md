@@ -8,7 +8,7 @@
 
 Estrutura inicial de um app Android em Kotlin (Jetpack Compose + Material 3) para mensagens individuais com foco em privacidade e evolução gradual para malha P2P.
 
-> **📲 Download direto (Android API 26+):** [Baixar `ChatMesh-v1.0.0.apk` (16,5 MB)](https://github.com/devairfernandes/Chat-mesh/releases/download/v1.0.0/ChatMesh-v1.0.0.apk) · [Ver página da Release `v1.0.0`](https://github.com/devairfernandes/Chat-mesh/releases/tag/v1.0.0)
+> **📲 Download direto (Android API 26+):** [Baixar `ChatMesh-v1.0.0.apk` (1,4 MB)](https://github.com/devairfernandes/Chat-mesh/releases/download/v1.0.0/ChatMesh-v1.0.0.apk) · [Ver página da Release `v1.0.0`](https://github.com/devairfernandes/Chat-mesh/releases/tag/v1.0.0)
 
 ## O que já está pronto
 - Projeto multi-módulo Gradle (`app`, `core/*`, `features/*`).

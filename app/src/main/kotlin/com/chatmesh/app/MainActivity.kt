@@ -51,6 +51,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private var pendingConversationId by mutableStateOf<String?>(null)
+    private var pendingInvite by mutableStateOf<Pair<String, String>?>(null)
 
     private val requestNotificationPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -59,7 +60,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestNotificationPermissionIfNeeded()
-        pendingConversationId = intent?.getStringExtra(ChatNotifications.EXTRA_CONVERSATION_ID)
+        consumeIntentExtras(intent)
         enableEdgeToEdge()
         setContent {
             ChatMeshTheme(dynamicColor = false) {
@@ -67,7 +68,9 @@ class MainActivity : ComponentActivity() {
                     container = appContainer,
                     initialLoggedIn = localStore.currentIdentitySnapshot != null,
                     pendingConversationId = pendingConversationId,
-                    onConsumePendingConversation = { pendingConversationId = null }
+                    onConsumePendingConversation = { pendingConversationId = null },
+                    pendingInvite = pendingInvite,
+                    onConsumePendingInvite = { pendingInvite = null }
                 )
             }
         }
@@ -76,9 +79,21 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        val convId = intent.getStringExtra(ChatNotifications.EXTRA_CONVERSATION_ID)
+        consumeIntentExtras(intent)
+    }
+
+    private fun consumeIntentExtras(intent: Intent?) {
+        val convId = intent?.getStringExtra(ChatNotifications.EXTRA_CONVERSATION_ID)
         if (!convId.isNullOrBlank()) {
             pendingConversationId = convId
+        }
+        val data = intent?.data
+        if (data != null && data.scheme == "chatmesh" && data.host == "add") {
+            val handle = data.getQueryParameter("handle")?.trim()?.lowercase()?.removePrefix("@")
+            if (!handle.isNullOrBlank()) {
+                val name = data.getQueryParameter("name")?.trim().orEmpty().ifEmpty { handle }
+                pendingInvite = name to handle
+            }
         }
     }
 
@@ -119,7 +134,9 @@ private fun ChatMeshNavRoot(
     container: AppContainer,
     initialLoggedIn: Boolean,
     pendingConversationId: String?,
-    onConsumePendingConversation: () -> Unit
+    onConsumePendingConversation: () -> Unit,
+    pendingInvite: Pair<String, String>?,
+    onConsumePendingInvite: () -> Unit
 ) {
     val navController = rememberNavController()
     val scope = rememberCoroutineScope()
@@ -163,6 +180,17 @@ private fun ChatMeshNavRoot(
                 launchSingleTop = true
             }
             onConsumePendingConversation()
+        }
+    }
+
+    LaunchedEffect(pendingInvite, identity?.userId) {
+        val invite = pendingInvite ?: return@LaunchedEffect
+        if (identity != null) {
+            val id = container.createConversation(invite.first, invite.second)
+            navController.navigate(Routes.chat(id)) {
+                launchSingleTop = true
+            }
+            onConsumePendingInvite()
         }
     }
 

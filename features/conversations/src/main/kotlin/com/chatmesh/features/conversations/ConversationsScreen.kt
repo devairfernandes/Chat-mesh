@@ -259,7 +259,20 @@ private fun NewConversationDialog(
         onRefresh()
     }
 
-    val cleanQuery = query.trim().lowercase().removePrefix("@")
+    val rawTrimmed = query.trim()
+    val parsedInviteHandle = remember(rawTrimmed) {
+        if (rawTrimmed.startsWith("chatmesh://add", ignoreCase = true)) {
+            val match = Regex("[?&]handle=([^&]+)").find(rawTrimmed)
+            match?.groupValues?.getOrNull(1)?.lowercase()?.removePrefix("@").orEmpty()
+        } else {
+            ""
+        }
+    }
+    val cleanQuery = if (parsedInviteHandle.isNotEmpty()) {
+        parsedInviteHandle
+    } else {
+        rawTrimmed.lowercase().removePrefix("@")
+    }
     val filtered = remember(directoryUsers, cleanQuery) {
         if (cleanQuery.isEmpty()) {
             directoryUsers

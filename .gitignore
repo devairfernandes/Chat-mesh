@@ -12,6 +12,9 @@
 local.properties
 *.apk
 *.aab
+*.jks
+*.keystore
+keystore.properties
 .kotlin
 node_modules
 backend/data
