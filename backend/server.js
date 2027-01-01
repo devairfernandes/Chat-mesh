@@ -3,23 +3,141 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { URL } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
 
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || '0.0.0.0';
 const DATA_DIR = process.env.DATA_DIR || path.join(process.cwd(), 'data');
-const STORE_FILE = path.join(DATA_DIR, 'relay-store.json');
+const DB_FILE = path.join(DATA_DIR, 'relay.sqlite');
+const LEGACY_JSON_FILE = path.join(DATA_DIR, 'relay-store.json');
 const MAX_BODY_BYTES = 256 * 1024; // 256 KB (texto + fotos/áudios leves cifrados)
 const DEFAULT_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 dias
 const MAX_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 dias
 const ACCOUNT_TTL_HOURS = Number(process.env.ACCOUNT_TTL_HOURS || 24);
 const ACCOUNT_TTL_MS = ACCOUNT_TTL_HOURS * 60 * 60 * 1000;
 const REQUIRE_AUTH = String(process.env.REQUIRE_AUTH || 'true').toLowerCase() !== 'false';
+const ALLOW_DIRECTORY_LIST = String(process.env.ALLOW_DIRECTORY_LIST || 'false').toLowerCase() === 'true';
 const MAX_CLOCK_SKEW_MS = 5 * 60 * 1000; // ±5 min contra replay
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
-/** @type {{ accounts: Record<string, any>, handleToUserId: Record<string, string>, envelopes: any[] }} */
-let store = loadStore();
+// Inicializa SQLite nativo do Node 24 com WAL para alta concorrência e durabilidade
+const db = new DatabaseSync(DB_FILE);
+db.exec(`
+  PRAGMA journal_mode = WAL;
+  PRAGMA synchronous = NORMAL;
+
+  CREATE TABLE IF NOT EXISTS accounts (
+    user_id TEXT PRIMARY KEY,
+    device_id TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    handle TEXT NOT NULL UNIQUE,
+    public_key_fingerprint TEXT NOT NULL DEFAULT '',
+    identity_public_key_base64 TEXT NOT NULL,
+    signed_pre_key_base64 TEXT NOT NULL DEFAULT '',
+    signature_base64 TEXT NOT NULL DEFAULT '',
+    one_time_pre_key_base64 TEXT,
+    updated_at_millis INTEGER NOT NULL,
+    last_seen_millis INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS envelopes (
+    envelope_id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL DEFAULT '',
+    sender_device_id TEXT NOT NULL DEFAULT '',
+    sender_user_id TEXT NOT NULL,
+    recipient_user_id TEXT NOT NULL,
+    protocol_version INTEGER NOT NULL DEFAULT 1,
+    ciphertext_base64 TEXT NOT NULL,
+    created_at_millis INTEGER NOT NULL,
+    expires_at_millis INTEGER NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_envelopes_recipient ON envelopes (recipient_user_id, created_at_millis);
+  CREATE INDEX IF NOT EXISTS idx_envelopes_expires ON envelopes (expires_at_millis);
+`);
+
+const stmts = {
+  getAccountById: db.prepare('SELECT * FROM accounts WHERE user_id = ?'),
+  getAccountByHandle: db.prepare('SELECT * FROM accounts WHERE handle = ?'),
+  upsertAccount: db.prepare(`
+    INSERT INTO accounts (
+      user_id, device_id, display_name, handle, public_key_fingerprint,
+      identity_public_key_base64, signed_pre_key_base64, signature_base64,
+      one_time_pre_key_base64, updated_at_millis, last_seen_millis
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(user_id) DO UPDATE SET
+      device_id = excluded.device_id,
+      display_name = excluded.display_name,
+      handle = excluded.handle,
+      public_key_fingerprint = excluded.public_key_fingerprint,
+      identity_public_key_base64 = excluded.identity_public_key_base64,
+      signed_pre_key_base64 = excluded.signed_pre_key_base64,
+      signature_base64 = excluded.signature_base64,
+      one_time_pre_key_base64 = excluded.one_time_pre_key_base64,
+      updated_at_millis = excluded.updated_at_millis,
+      last_seen_millis = excluded.last_seen_millis
+  `),
+  listAccounts: db.prepare('SELECT user_id, display_name, handle, public_key_fingerprint FROM accounts ORDER BY display_name COLLATE NOCASE'),
+  countAccounts: db.prepare('SELECT COUNT(*) AS cnt FROM accounts'),
+  allAccountsForPurge: db.prepare('SELECT user_id, last_seen_millis, updated_at_millis FROM accounts'),
+  deleteAccount: db.prepare('DELETE FROM accounts WHERE user_id = ?'),
+  touchAccount: db.prepare('UPDATE accounts SET last_seen_millis = ? WHERE user_id = ?'),
+
+  insertEnvelope: db.prepare(`
+    INSERT OR IGNORE INTO envelopes (
+      envelope_id, conversation_id, sender_device_id, sender_user_id,
+      recipient_user_id, protocol_version, ciphertext_base64,
+      created_at_millis, expires_at_millis
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `),
+  getPendingForRecipient: db.prepare(`
+    SELECT * FROM envelopes
+    WHERE recipient_user_id = ? AND expires_at_millis > ?
+    ORDER BY created_at_millis ASC
+    LIMIT ?
+  `),
+  hasPendingForRecipient: db.prepare(`
+    SELECT 1 FROM envelopes WHERE recipient_user_id = ? AND expires_at_millis > ? LIMIT 1
+  `),
+  getEnvelopeById: db.prepare('SELECT envelope_id, sender_user_id, recipient_user_id FROM envelopes WHERE envelope_id = ?'),
+  deleteEnvelopeById: db.prepare('DELETE FROM envelopes WHERE envelope_id = ?'),
+  countEnvelopes: db.prepare('SELECT COUNT(*) AS cnt FROM envelopes'),
+  purgeExpiredEnvelopes: db.prepare('DELETE FROM envelopes WHERE expires_at_millis <= ?'),
+};
+
+function migrateLegacyJsonIfNeeded() {
+  if (!fs.existsSync(LEGACY_JSON_FILE)) return;
+  try {
+    const raw = fs.readFileSync(LEGACY_JSON_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    const accounts = Object.values(parsed.accounts || {});
+    for (const acc of accounts) {
+      if (!acc?.userId || !acc?.handle || !acc?.identityPublicKeyBase64) continue;
+      if (stmts.getAccountByHandle.get(String(acc.handle).toLowerCase())) continue;
+      const now = Date.now();
+      stmts.upsertAccount.run(
+        String(acc.userId),
+        String(acc.deviceId || 'migrated'),
+        String(acc.displayName || acc.handle),
+        String(acc.handle).toLowerCase(),
+        String(acc.publicKeyFingerprint || ''),
+        String(acc.identityPublicKeyBase64),
+        String(acc.signedPreKeyBase64 || ''),
+        String(acc.signatureBase64 || ''),
+        acc.oneTimePreKeyBase64 ? String(acc.oneTimePreKeyBase64) : null,
+        Number(acc.updatedAtMillis || now),
+        Number(acc.lastSeenMillis || acc.updatedAtMillis || now)
+      );
+    }
+    fs.renameSync(LEGACY_JSON_FILE, `${LEGACY_JSON_FILE}.migrated`);
+    console.log(`[chatmesh-relay] migradas ${accounts.length} contas do JSON legado para SQLite`);
+  } catch (err) {
+    console.error('[chatmesh-relay] falha ao migrar JSON legado:', err.message);
+  }
+}
+
+migrateLegacyJsonIfNeeded();
 
 /** @type {Map<string, Set<import('node:http').ServerResponse>>} */
 const sseClients = new Map();
@@ -62,12 +180,6 @@ function verifyEcdsaSignature(publicKeySpkiBase64, canonicalMessage, signatureDe
   }
 }
 
-/**
- * Verifica assinatura ECDSA P-256 nas requisições autenticadas:
- *   X-ChatMesh-User-Id: <userId>
- *   X-ChatMesh-Timestamp: <epochMillis>
- *   X-ChatMesh-Signature: Base64(DER SHA256withECDSA over "METHOD\nPATH\nTS\nSHA256_HEX_BODY")
- */
 function verifyRequestAuth(req, method, pathname, rawBody, expectedUserId) {
   if (!REQUIRE_AUTH) return { ok: true };
 
@@ -87,13 +199,13 @@ function verifyRequestAuth(req, method, pathname, rawBody, expectedUserId) {
     return { ok: false, status: 401, error: 'TIMESTAMP_OUT_OF_RANGE' };
   }
 
-  const account = store.accounts[userId];
-  if (!account || !account.identityPublicKeyBase64) {
+  const account = stmts.getAccountById.get(userId);
+  if (!account || !account.identity_public_key_base64) {
     return { ok: false, status: 401, error: 'ACCOUNT_NOT_REGISTERED' };
   }
 
   const canonical = `${method.toUpperCase()}\n${pathname}\n${tsRaw}\n${sha256Hex(rawBody || '')}`;
-  const valid = verifyEcdsaSignature(account.identityPublicKeyBase64, canonical, signature);
+  const valid = verifyEcdsaSignature(account.identity_public_key_base64, canonical, signature);
   if (!valid) {
     return { ok: false, status: 401, error: 'INVALID_SIGNATURE' };
   }
@@ -127,10 +239,24 @@ function notifySenderReceipt(senderUserId, envelopeId) {
 }
 
 function touchAccount(userId) {
-  const acc = store.accounts[userId];
-  if (acc) {
-    acc.lastSeenMillis = Date.now();
+  stmts.touchAccount.run(Date.now(), userId);
+}
+
+function purgeExpired() {
+  const now = Date.now();
+  const envInfo = stmts.purgeExpiredEnvelopes.run(now);
+  let removedAccounts = 0;
+
+  const rows = stmts.allAccountsForPurge.all();
+  for (const row of rows) {
+    const activeStream = sseClients.has(row.user_id) && sseClients.get(row.user_id).size > 0;
+    const lastSeen = Number(row.last_seen_millis || row.updated_at_millis || now);
+    if (!activeStream && now - lastSeen > ACCOUNT_TTL_MS) {
+      stmts.deleteAccount.run(row.user_id);
+      removedAccounts++;
+    }
   }
+  return { removedEnvelopes: envInfo.changes, removedAccounts };
 }
 
 setInterval(() => {
@@ -145,8 +271,8 @@ setInterval(() => {
     }
     if (clients.size === 0) {
       sseClients.delete(userId);
-    } else if (store.accounts[userId]) {
-      store.accounts[userId].lastSeenMillis = now;
+    } else {
+      stmts.touchAccount.run(now, userId);
     }
   }
   for (const [key, bucket] of rateBuckets.entries()) {
@@ -154,55 +280,9 @@ setInterval(() => {
   }
 }, 20_000).unref();
 
-function loadStore() {
-  try {
-    if (fs.existsSync(STORE_FILE)) {
-      const raw = fs.readFileSync(STORE_FILE, 'utf8');
-      const parsed = JSON.parse(raw);
-      return {
-        accounts: parsed.accounts || {},
-        handleToUserId: parsed.handleToUserId || {},
-        envelopes: Array.isArray(parsed.envelopes) ? parsed.envelopes : [],
-      };
-    }
-  } catch (err) {
-    console.error('[relay] Falha ao carregar store, iniciando vazio:', err.message);
-  }
-  return { accounts: {}, handleToUserId: {}, envelopes: [] };
-}
-
-function saveStore() {
-  const tmpFile = `${STORE_FILE}.tmp`;
-  fs.writeFileSync(tmpFile, JSON.stringify(store), 'utf8');
-  fs.renameSync(tmpFile, STORE_FILE);
-}
-
-function purgeExpired() {
-  const now = Date.now();
-  let changed = false;
-
-  const beforeEnvelopes = store.envelopes.length;
-  store.envelopes = store.envelopes.filter((env) => Number(env.expiresAtMillis) > now);
-  const removedEnvelopes = beforeEnvelopes - store.envelopes.length;
-  if (removedEnvelopes > 0) changed = true;
-
-  let removedAccounts = 0;
-  for (const [userId, acc] of Object.entries(store.accounts)) {
-    const activeStream = sseClients.has(userId) && sseClients.get(userId).size > 0;
-    const lastSeen = Number(acc.lastSeenMillis || acc.updatedAtMillis || now);
-    if (!activeStream && now - lastSeen > ACCOUNT_TTL_MS) {
-      if (acc.handle && store.handleToUserId[acc.handle] === userId) {
-        delete store.handleToUserId[acc.handle];
-      }
-      delete store.accounts[userId];
-      removedAccounts++;
-      changed = true;
-    }
-  }
-
-  if (changed) saveStore();
-  return { removedEnvelopes, removedAccounts };
-}
+setInterval(() => {
+  purgeExpired();
+}, 5 * 60 * 1000).unref();
 
 function sendJson(res, statusCode, payload) {
   const body = JSON.stringify(payload);
@@ -250,24 +330,34 @@ function sanitizeHandle(handle) {
   return String(handle || '').trim().toLowerCase().replace(/^@/, '');
 }
 
-function publicAccountView(acc) {
+function rowToPublicAccount(row) {
   return {
-    userId: acc.userId,
-    deviceId: acc.deviceId,
-    displayName: acc.displayName,
-    handle: acc.handle,
-    publicKeyFingerprint: acc.publicKeyFingerprint,
-    identityPublicKeyBase64: acc.identityPublicKeyBase64,
-    signedPreKeyBase64: acc.signedPreKeyBase64,
-    signatureBase64: acc.signatureBase64,
-    oneTimePreKeyBase64: acc.oneTimePreKeyBase64 ?? null,
-    updatedAtMillis: acc.updatedAtMillis,
+    userId: row.user_id,
+    deviceId: row.device_id,
+    displayName: row.display_name,
+    handle: row.handle,
+    publicKeyFingerprint: row.public_key_fingerprint,
+    identityPublicKeyBase64: row.identity_public_key_base64,
+    signedPreKeyBase64: row.signed_pre_key_base64,
+    signatureBase64: row.signature_base64,
+    oneTimePreKeyBase64: row.one_time_pre_key_base64 ?? null,
+    updatedAtMillis: row.updated_at_millis,
   };
 }
 
-setInterval(() => {
-  purgeExpired();
-}, 5 * 60 * 1000).unref();
+function rowToEnvelopeDto(row) {
+  return {
+    envelopeId: row.envelope_id,
+    conversationId: row.conversation_id,
+    senderDeviceId: row.sender_device_id,
+    senderUserId: row.sender_user_id,
+    recipientUserId: row.recipient_user_id,
+    protocolVersion: row.protocol_version,
+    ciphertextBase64: row.ciphertext_base64,
+    createdAtMillis: row.created_at_millis,
+    expiresAtMillis: row.expires_at_millis,
+  };
+}
 
 const server = http.createServer(async (req, res) => {
   const method = req.method || 'GET';
@@ -285,10 +375,12 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, {
         status: 'ok',
         service: 'chatmesh-relay',
+        storage: 'sqlite',
         authRequired: REQUIRE_AUTH,
+        directoryListing: ALLOW_DIRECTORY_LIST,
         e2eeVersion: 1,
-        accounts: Object.keys(store.accounts).length,
-        pendingEnvelopes: store.envelopes.length,
+        accounts: stmts.countAccounts.get().cnt,
+        pendingEnvelopes: stmts.countEnvelopes.get().cnt,
         connectedStreams: Array.from(sseClients.values()).reduce((sum, s) => sum + s.size, 0),
         accountTtlHours: ACCOUNT_TTL_HOURS,
         timestampMillis: Date.now(),
@@ -323,10 +415,7 @@ const server = http.createServer(async (req, res) => {
       set.add(res);
       touchAccount(recipientId);
 
-      const hasPending = store.envelopes.some(
-        (env) => env.recipientUserId === recipientId && Number(env.expiresAtMillis) > Date.now()
-      );
-      if (hasPending) {
+      if (stmts.hasPendingForRecipient.get(recipientId, Date.now())) {
         notifyRecipient(recipientId, 'pending');
       }
 
@@ -340,11 +429,12 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // POST /v1/accounts — registra ou atualiza conta + valida assinatura da chave pública
+    // POST /v1/accounts — registra ou atualiza conta com proteção contra tomada de @handle
     if (method === 'POST' && pathname === '/v1/accounts') {
       if (!checkRateLimit(`reg:${ip}`, 25)) {
         return sendJson(res, 429, { error: 'RATE_LIMIT_EXCEEDED' });
       }
+      purgeExpired();
       const raw = await readRawBody(req);
       const body = parseJsonOrThrow(raw);
       const userId = String(body.userId || '').trim();
@@ -361,7 +451,6 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { error: 'INVALID_HANDLE' });
       }
 
-      // Valida prova de posse da chave privada (assinatura ECDSA sobre a própria chave pública)
       if (REQUIRE_AUTH) {
         const keyProofValid = verifyEcdsaSignature(identityPublicKeyBase64, identityPublicKeyBase64, signatureBase64);
         if (!keyProofValid) {
@@ -369,63 +458,69 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      const existingOwner = store.handleToUserId[handle];
-      if (existingOwner && existingOwner !== userId) {
-        delete store.accounts[existingOwner];
+      // Proteção contra tomada de conta: impede outro userId de roubar um @handle ativo
+      const existingByHandle = stmts.getAccountByHandle.get(handle);
+      if (existingByHandle && existingByHandle.user_id !== userId) {
+        return sendJson(res, 409, { error: 'HANDLE_ALREADY_TAKEN' });
+      }
+
+      // Se o mesmo userId já existe com outra chave pública, exige assinatura da chave atual
+      const existingById = stmts.getAccountById.get(userId);
+      if (existingById && existingById.identity_public_key_base64 !== identityPublicKeyBase64 && REQUIRE_AUTH) {
+        const auth = verifyRequestAuth(req, method, pathname, raw, userId);
+        if (!auth.ok) {
+          return sendJson(res, 403, { error: 'KEY_CHANGE_REQUIRES_AUTH' });
+        }
       }
 
       const now = Date.now();
-      const record = {
+      stmts.upsertAccount.run(
         userId,
         deviceId,
         displayName,
         handle,
-        publicKeyFingerprint: String(body.publicKeyFingerprint || '').trim(),
+        String(body.publicKeyFingerprint || '').trim(),
         identityPublicKeyBase64,
-        signedPreKeyBase64: String(body.signedPreKeyBase64 || ''),
+        String(body.signedPreKeyBase64 || ''),
         signatureBase64,
-        oneTimePreKeyBase64: body.oneTimePreKeyBase64 ? String(body.oneTimePreKeyBase64) : null,
-        updatedAtMillis: now,
-        lastSeenMillis: now,
-      };
+        body.oneTimePreKeyBase64 ? String(body.oneTimePreKeyBase64) : null,
+        now,
+        now
+      );
 
-      const previous = store.accounts[userId];
-      if (previous && previous.handle && previous.handle !== handle) {
-        delete store.handleToUserId[previous.handle];
-      }
-
-      store.accounts[userId] = record;
-      store.handleToUserId[handle] = userId;
-      saveStore();
-
-      return sendJson(res, 200, publicAccountView(record));
+      const saved = stmts.getAccountById.get(userId);
+      return sendJson(res, 200, rowToPublicAccount(saved));
     }
 
-    // GET /v1/accounts — lista contas públicas (MVP discovery)
+    // GET /v1/accounts — desabilitado por padrão em produção para evitar enumeração
     if (method === 'GET' && pathname === '/v1/accounts') {
+      if (!ALLOW_DIRECTORY_LIST) {
+        return sendJson(res, 403, { error: 'DIRECTORY_LISTING_DISABLED' });
+      }
       purgeExpired();
-      const list = Object.values(store.accounts).map((acc) => ({
-        userId: acc.userId,
-        displayName: acc.displayName,
-        handle: acc.handle,
-        publicKeyFingerprint: acc.publicKeyFingerprint,
+      const rows = stmts.listAccounts.all();
+      const list = rows.map((row) => ({
+        userId: row.user_id,
+        displayName: row.display_name,
+        handle: row.handle,
+        publicKeyFingerprint: row.public_key_fingerprint,
       }));
       return sendJson(res, 200, { accounts: list });
     }
 
-    // GET /v1/accounts/:idOrHandle — consulta chave pública por userId ou @handle
+    // GET /v1/accounts/:idOrHandle — busca exata por userId ou @handle
     if (method === 'GET' && pathname.startsWith('/v1/accounts/')) {
       purgeExpired();
       const rawKey = decodeURIComponent(pathname.slice('/v1/accounts/'.length));
       const cleanHandle = sanitizeHandle(rawKey);
-      const userId = store.accounts[rawKey] ? rawKey : store.handleToUserId[cleanHandle];
-      if (!userId || !store.accounts[userId]) {
+      const row = stmts.getAccountById.get(rawKey) || stmts.getAccountByHandle.get(cleanHandle);
+      if (!row) {
         return sendJson(res, 404, { error: 'ACCOUNT_NOT_FOUND' });
       }
-      return sendJson(res, 200, publicAccountView(store.accounts[userId]));
+      return sendJson(res, 200, rowToPublicAccount(row));
     }
 
-    // POST /v1/delivery/envelopes — enfileira envelope cifrado autenticado pelo remetente
+    // POST /v1/delivery/envelopes — enfileira envelope cifrado autenticado
     if (method === 'POST' && pathname === '/v1/delivery/envelopes') {
       if (!checkRateLimit(`send:${ip}`, 90)) {
         return sendJson(res, 429, { error: 'RATE_LIMIT_EXCEEDED' });
@@ -455,28 +550,24 @@ const server = http.createServer(async (req, res) => {
         : DEFAULT_TTL_MS;
       const safeExpiresAt = now + Math.min(requestedTtl, MAX_TTL_MS);
 
-      const exists = store.envelopes.some((env) => env.envelopeId === envelopeId);
-      if (!exists) {
-        store.envelopes.push({
-          envelopeId,
-          conversationId,
-          senderDeviceId,
-          senderUserId,
-          recipientUserId,
-          protocolVersion: Number(body.protocolVersion || 1),
-          ciphertextBase64,
-          createdAtMillis: Number(body.createdAtMillis || now),
-          expiresAtMillis: safeExpiresAt,
-        });
-        saveStore();
-      }
+      stmts.insertEnvelope.run(
+        envelopeId,
+        conversationId,
+        senderDeviceId,
+        senderUserId,
+        recipientUserId,
+        Number(body.protocolVersion || 1),
+        ciphertextBase64,
+        Number(body.createdAtMillis || now),
+        safeExpiresAt
+      );
 
       touchAccount(senderUserId);
       notifyRecipient(recipientUserId, envelopeId);
       return sendJson(res, 202, { accepted: true, envelopeId, expiresAtMillis: safeExpiresAt });
     }
 
-    // GET /v1/delivery/envelopes?recipientId=... — busca pendentes (somente o dono autenticado)
+    // GET /v1/delivery/envelopes?recipientId=... — busca pendentes (somente o dono)
     if (method === 'GET' && pathname === '/v1/delivery/envelopes') {
       purgeExpired();
       const recipientId = String(reqUrl.searchParams.get('recipientId') || '').trim();
@@ -490,15 +581,11 @@ const server = http.createServer(async (req, res) => {
       }
       touchAccount(recipientId);
 
-      const pending = store.envelopes
-        .filter((env) => env.recipientUserId === recipientId)
-        .sort((a, b) => a.createdAtMillis - b.createdAtMillis)
-        .slice(0, limit);
-
-      return sendJson(res, 200, { envelopes: pending });
+      const rows = stmts.getPendingForRecipient.all(recipientId, Date.now(), limit);
+      return sendJson(res, 200, { envelopes: rows.map(rowToEnvelopeDto) });
     }
 
-    // POST /v1/delivery/ack — remove envelopes entregues (somente o dono autenticado)
+    // POST /v1/delivery/ack — remove envelopes entregues e emite recibo (✓✓) ao remetente
     if (method === 'POST' && pathname === '/v1/delivery/ack') {
       const raw = await readRawBody(req);
       const body = parseJsonOrThrow(raw);
@@ -510,18 +597,17 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, auth.status, { error: auth.error });
       }
       const effectiveOwner = recipientUserId || auth.userId;
-      const idSet = new Set(envelopeIds);
 
+      let removed = 0;
       const deliveredReceipts = [];
-      const before = store.envelopes.length;
-      store.envelopes = store.envelopes.filter((env) => {
-        if (!idSet.has(env.envelopeId)) return true;
-        if (effectiveOwner && env.recipientUserId !== effectiveOwner) return true;
-        deliveredReceipts.push({ senderUserId: env.senderUserId, envelopeId: env.envelopeId });
-        return false;
-      });
-      const removed = before - store.envelopes.length;
-      if (removed > 0) saveStore();
+      for (const envId of envelopeIds) {
+        const row = stmts.getEnvelopeById.get(envId);
+        if (!row) continue;
+        if (effectiveOwner && row.recipient_user_id !== effectiveOwner) continue;
+        stmts.deleteEnvelopeById.run(envId);
+        deliveredReceipts.push({ senderUserId: row.sender_user_id, envelopeId: row.envelope_id });
+        removed++;
+      }
 
       for (const receipt of deliveredReceipts) {
         notifySenderReceipt(receipt.senderUserId, receipt.envelopeId);
@@ -544,5 +630,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`[chatmesh-relay] escutando em http://${HOST}:${PORT} (auth=${REQUIRE_AUTH}, ttl=${ACCOUNT_TTL_HOURS}h)`);
+  console.log(
+    `[chatmesh-relay] SQLite em ${DB_FILE} | http://${HOST}:${PORT} (auth=${REQUIRE_AUTH}, dirList=${ALLOW_DIRECTORY_LIST}, ttl=${ACCOUNT_TTL_HOURS}h)`
+  );
 });

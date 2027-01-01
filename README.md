@@ -1,14 +1,14 @@
 # ChatMesh
 
-[![Release](https://img.shields.io/badge/APK-v0.3.0%20E2EE-3DDC84?style=for-the-badge&logo=android&logoColor=white)](https://github.com/devairfernandes/Chat-mesh/releases/download/v0.3.0/ChatMesh-v0.3.0-debug.apk)
+[![Release](https://img.shields.io/github/v/release/devairfernandes/Chat-mesh?style=for-the-badge&color=3DDC84&logo=android&logoColor=white&label=Release)](https://github.com/devairfernandes/Chat-mesh/releases/latest)
 [![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white)](https://kotlinlang.org/)
 [![Android](https://img.shields.io/badge/Android-API%2026%2B-3DDC84?style=for-the-badge&logo=android&logoColor=white)](https://developer.android.com/)
 [![Node.js](https://img.shields.io/badge/Relay-Node.js%2020%2B-10b981?style=for-the-badge&logo=node.js&logoColor=white)](https://nodejs.org/)
-[![Status](https://img.shields.io/badge/Status-MVP%20%2F%20Alpha-f59e0b?style=for-the-badge)](#o-que-já-está-pronto)
+[![Status](https://img.shields.io/badge/Status-v1.0.0%20Stable-10b981?style=for-the-badge)](#o-que-já-está-pronto)
 
 Estrutura inicial de um app Android em Kotlin (Jetpack Compose + Material 3) para mensagens individuais com foco em privacidade e evolução gradual para malha P2P.
 
-> **📲 Download direto (Android API 26+):** [Baixar `ChatMesh-v0.3.0-debug.apk` (16,6 MB)](https://github.com/devairfernandes/Chat-mesh/releases/download/v0.3.0/ChatMesh-v0.3.0-debug.apk) · [Ver página da Release `v0.3.0`](https://github.com/devairfernandes/Chat-mesh/releases/tag/v0.3.0)
+> **📲 Download direto (Android API 26+):** [Baixar `ChatMesh-v1.0.0.apk` (16,5 MB)](https://github.com/devairfernandes/Chat-mesh/releases/download/v1.0.0/ChatMesh-v1.0.0.apk) · [Ver página da Release `v1.0.0`](https://github.com/devairfernandes/Chat-mesh/releases/tag/v1.0.0)
 
 ## O que já está pronto
 - Projeto multi-módulo Gradle (`app`, `core/*`, `features/*`).

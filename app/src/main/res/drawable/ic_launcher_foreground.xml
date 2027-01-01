@@ -1,0 +1,31 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Alça do cadeado centralizada na safe-zone -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M43,43V36.5C43,30.42 47.92,25.5 54,25.5C60.08,25.5 65,30.42 65,36.5V43"
+        android:strokeWidth="5.2"
+        android:strokeColor="#E8FBF6"
+        android:strokeLineCap="round" />
+    <!-- Balão de conversa -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,41.5C41.85,41.5 32,49.85 32,60.15C32,64.25 33.55,68.02 36.2,71.08L33.2,79.2L42.5,75.82C45.95,77.52 49.88,78.5 54,78.5C66.15,78.5 76,70.15 76,59.85C76,49.55 66.15,41.5 54,41.5Z"
+        android:strokeWidth="5.0"
+        android:strokeColor="#E8FBF6"
+        android:strokeLineJoin="round" />
+    <!-- Linhas de conexão dos 4 nós de malha -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,51.5L45.5,60L54,68.5L62.5,60Z"
+        android:strokeWidth="2.8"
+        android:strokeColor="#E8FBF6"
+        android:strokeLineJoin="round" />
+    <!-- 4 nós -->
+    <path
+        android:fillColor="#E8FBF6"
+        android:pathData="M54,47.8a3.7,3.7 0,1 0,0 7.4a3.7,3.7 0,1 0,0 -7.4zM45.5,56.3a3.7,3.7 0,1 0,0 7.4a3.7,3.7 0,1 0,0 -7.4zM62.5,56.3a3.7,3.7 0,1 0,0 7.4a3.7,3.7 0,1 0,0 -7.4zM54,64.8a3.7,3.7 0,1 0,0 7.4a3.7,3.7 0,1 0,0 -7.4z" />
+</vector>

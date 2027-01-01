@@ -86,11 +86,20 @@ class SharedPreferencesLocalStore(context: Context) : LocalStore {
     }
 
     fun savePrivateKey(privateKeyPkcs8Base64: String) {
-        prefs.edit().putString(KEY_PRIVATE_KEY, privateKeyPkcs8Base64).apply()
+        val protectedValue = runCatching { KeystoreVault.encrypt(privateKeyPkcs8Base64) }
+            .getOrDefault(privateKeyPkcs8Base64)
+        prefs.edit().putString(KEY_PRIVATE_KEY, protectedValue).apply()
     }
 
-    fun loadPrivateKey(): String? =
-        prefs.getString(KEY_PRIVATE_KEY, null)?.takeIf { it.isNotBlank() }
+    fun loadPrivateKey(): String? {
+        val raw = prefs.getString(KEY_PRIVATE_KEY, null)?.takeIf { it.isNotBlank() } ?: return null
+        val decrypted = KeystoreVault.decrypt(raw) ?: return null
+        // Migração transparente: se estava salvo sem Android Keystore, recifra agora
+        if (!KeystoreVault.isEncrypted(raw)) {
+            savePrivateKey(decrypted)
+        }
+        return decrypted
+    }
 
     override suspend fun upsertConversation(conversation: Conversation) {
         val updated = _conversations.updateAndGetList { current ->

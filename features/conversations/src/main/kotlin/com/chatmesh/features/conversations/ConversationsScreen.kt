@@ -319,9 +319,9 @@ private fun NewConversationDialog(
                 } else if (filtered.isEmpty()) {
                     Text(
                         text = if (cleanQuery.isEmpty()) {
-                            "Nenhum outro usuário cadastrado no servidor ainda. Peça para alguém criar conta no app ou digite o @usuario acima."
+                            "Por privacidade, a lista pública fica desativada em produção. Digite o @usuario exato acima para iniciar a conversa."
                         } else {
-                            "Nenhum usuário encontrado para \"@$cleanQuery\". Você pode iniciar a conversa manualmente abaixo."
+                            "Toque em \"Adicionar @$cleanQuery\" abaixo para buscar a chave pública e iniciar a conversa."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
