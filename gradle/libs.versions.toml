@@ -8,6 +8,8 @@ composeBom = "2025.03.00"
 navigationCompose = "2.8.9"
 coroutines = "1.10.1"
 zxing = "3.5.3"
+playServicesNearby = "19.3.0"
+fragment = "1.8.6"
 junit = "4.13.2"
 
 [libraries]
@@ -26,6 +28,8 @@ androidx-navigation-compose = { group = "androidx.navigation", name = "navigatio
 kotlinx-coroutines-core = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-core", version.ref = "coroutines" }
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "coroutines" }
 zxing-core = { group = "com.google.zxing", name = "core", version.ref = "zxing" }
+play-services-nearby = { group = "com.google.android.gms", name = "play-services-nearby", version.ref = "playServicesNearby" }
+androidx-fragment = { group = "androidx.fragment", name = "fragment", version.ref = "fragment" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 
 [plugins]

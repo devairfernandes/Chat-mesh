@@ -64,6 +64,7 @@ import com.google.zxing.qrcode.QRCodeWriter
 fun SettingsScreen(
     identity: DeviceIdentity?,
     settings: MeshSettings,
+    meshConnectedPeers: Int = 0,
     onBack: () -> Unit,
     onUpdateSettings: ((MeshSettings) -> MeshSettings) -> Unit,
     onResetIdentity: () -> Unit,
@@ -239,12 +240,16 @@ fun SettingsScreen(
             )
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-            SectionHeader("Malha P2P (Fase 3 — futuro)")
+            SectionHeader("Malha P2P local (BLE + Wi-Fi Direct)")
             SettingsSwitchRow(
-                title = "Encaminhamento opcional entre aparelhos próximos",
-                subtitle = "Exige consentimento explícito e ainda está desabilitado neste MVP.",
+                title = "Encaminhamento entre aparelhos próximos",
+                subtitle = if (settings.enableNearbyMeshRelay) {
+                    "Ativo • $meshConnectedPeers aparelho(s) conectado(s) na malha (até ${settings.maxHopCount} saltos)."
+                } else {
+                    "Desligado por padrão. Ative para enviar e repassar mensagens cifradas sem internet."
+                },
                 checked = settings.enableNearbyMeshRelay,
-                enabled = false,
+                enabled = true,
                 onCheckedChange = { enabled ->
                     onUpdateSettings { it.copy(enableNearbyMeshRelay = enabled) }
                 }

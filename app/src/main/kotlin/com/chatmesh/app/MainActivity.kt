@@ -34,6 +34,7 @@ import com.chatmesh.features.chat.ChatScreen
 import com.chatmesh.features.conversations.ConversationsScreen
 import com.chatmesh.features.login.LoginScreen
 import com.chatmesh.features.settings.SettingsScreen
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -41,13 +42,20 @@ class MainActivity : ComponentActivity() {
 
     private val notifications by lazy { ChatNotifications(applicationContext) }
     private val localStore by lazy { SharedPreferencesLocalStore(applicationContext) }
-    private val appContainer by lazy {
+    private val meshManager: NearbyMeshManager by lazy {
+        NearbyMeshManager(applicationContext) { envelope, _ ->
+            lifecycleScope.launch {
+                appContainer.handleIncomingMeshEnvelope(envelope)
+            }
+        }
+    }
+    private val appContainer: AppContainer by lazy {
         AppContainer(
             localStore = localStore,
             onIncomingMessageNotification = { conversationId, senderName, preview ->
                 notifications.showIncomingMessage(conversationId, senderName, preview)
             }
-        )
+        ).also { it.meshManager = meshManager }
     }
 
     private var pendingConversationId by mutableStateOf<String?>(null)
@@ -56,6 +64,14 @@ class MainActivity : ComponentActivity() {
     private val requestNotificationPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { /* Permissão concedida ou recusada pelo usuário */ }
+
+    private val requestMeshPermissions = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        if (grants.values.all { it }) {
+            lifecycleScope.launch { meshManager.startDiscovery() }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -70,7 +86,18 @@ class MainActivity : ComponentActivity() {
                     pendingConversationId = pendingConversationId,
                     onConsumePendingConversation = { pendingConversationId = null },
                     pendingInvite = pendingInvite,
-                    onConsumePendingInvite = { pendingInvite = null }
+                    onConsumePendingInvite = { pendingInvite = null },
+                    onEnsureMeshPermissionsAndStart = { endpointName, maxHops ->
+                        meshManager.configure(endpointName, maxHops)
+                        if (hasMeshPermissions()) {
+                            lifecycleScope.launch { meshManager.startDiscovery() }
+                        } else {
+                            requestMeshPermissions.launch(requiredMeshPermissions())
+                        }
+                    },
+                    onStopMesh = {
+                        lifecycleScope.launch { meshManager.stopDiscovery() }
+                    }
                 )
             }
         }
@@ -107,6 +134,29 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
+    override fun onDestroy() {
+        lifecycleScope.launch { meshManager.stopDiscovery() }
+        super.onDestroy()
+    }
+
+    private fun requiredMeshPermissions(): Array<String> = buildList {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            add(Manifest.permission.BLUETOOTH_SCAN)
+            add(Manifest.permission.BLUETOOTH_ADVERTISE)
+            add(Manifest.permission.BLUETOOTH_CONNECT)
+        } else {
+            add(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            add(Manifest.permission.NEARBY_WIFI_DEVICES)
+        }
+    }.toTypedArray()
+
+    private fun hasMeshPermissions(): Boolean =
+        requiredMeshPermissions().all {
+            ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+        }
+
     private fun requestNotificationPermissionIfNeeded() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
@@ -136,7 +186,9 @@ private fun ChatMeshNavRoot(
     pendingConversationId: String?,
     onConsumePendingConversation: () -> Unit,
     pendingInvite: Pair<String, String>?,
-    onConsumePendingInvite: () -> Unit
+    onConsumePendingInvite: () -> Unit,
+    onEnsureMeshPermissionsAndStart: (endpointName: String, maxHops: Int) -> Unit,
+    onStopMesh: () -> Unit
 ) {
     val navController = rememberNavController()
     val scope = rememberCoroutineScope()
@@ -146,6 +198,22 @@ private fun ChatMeshNavRoot(
     val settings by container.settings.collectAsState(initial = MeshSettings())
     val directoryUsers by container.directoryUsers.collectAsState(initial = emptyList())
     val isLoadingDirectory by container.isLoadingDirectory.collectAsState(initial = false)
+    val meshConnectedPeers by container.meshConnectedPeerCount.collectAsState(initial = 0)
+
+    LaunchedEffect(
+        settings.enableNearbyMeshRelay,
+        settings.restrictOnLowBattery,
+        settings.maxHopCount,
+        identity?.handle
+    ) {
+        val handle = identity?.handle
+        val batteryBlocked = settings.restrictOnLowBattery && (container.meshManager?.isBatteryTooLow() == true)
+        if (settings.enableNearbyMeshRelay && !handle.isNullOrBlank() && !batteryBlocked) {
+            onEnsureMeshPermissionsAndStart(handle, settings.maxHopCount)
+        } else {
+            onStopMesh()
+        }
+    }
 
     val startDestination = remember {
         if (initialLoggedIn) Routes.CONVERSATIONS else Routes.LOGIN
@@ -284,6 +352,7 @@ private fun ChatMeshNavRoot(
             SettingsScreen(
                 identity = identity,
                 settings = settings,
+                meshConnectedPeers = meshConnectedPeers,
                 onBack = { navController.popBackStack() },
                 onUpdateSettings = { transform ->
                     scope.launch {

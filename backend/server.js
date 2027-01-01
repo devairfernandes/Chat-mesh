@@ -16,7 +16,7 @@ const MAX_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 dias
 const ACCOUNT_TTL_HOURS = Number(process.env.ACCOUNT_TTL_HOURS || 24);
 const ACCOUNT_TTL_MS = ACCOUNT_TTL_HOURS * 60 * 60 * 1000;
 const REQUIRE_AUTH = String(process.env.REQUIRE_AUTH || 'true').toLowerCase() !== 'false';
-const ALLOW_DIRECTORY_LIST = String(process.env.ALLOW_DIRECTORY_LIST || 'false').toLowerCase() === 'true';
+const ALLOW_DIRECTORY_LIST = String(process.env.ALLOW_DIRECTORY_LIST || 'true').toLowerCase() !== 'false';
 const MAX_CLOCK_SKEW_MS = 5 * 60 * 1000; // ±5 min contra replay
 
 fs.mkdirSync(DATA_DIR, { recursive: true });

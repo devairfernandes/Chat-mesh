@@ -30,6 +30,17 @@ class AppContainer(
 
     @Volatile
     var isAppInForeground: Boolean = true
+
+    var meshManager: NearbyMeshManager? = null
+
+    val meshConnectedPeerCount: Flow<Int>
+        get() = meshManager?.connectedPeerCount ?: MutableStateFlow(0).asStateFlow()
+
+    suspend fun handleIncomingMeshEnvelope(envelope: EncryptedEnvelope) {
+        val identity = localStore.deviceIdentity.first() ?: return
+        if (envelope.recipientUserId != identity.userId) return
+        processIncomingEnvelope(identity, envelope, viaMesh = true)
+    }
     val deviceIdentity: Flow<DeviceIdentity?> = localStore.deviceIdentity
     val conversations: Flow<List<Conversation>> = localStore.conversations
     val settings: Flow<MeshSettings> = localStore.settings
@@ -219,8 +230,20 @@ class AppContainer(
         if (result.isSuccess) {
             localStore.removeFromOutgoingQueue(envelope.envelopeId)
             localStore.updateMessageStatus(messageId, MessageStatus.SENT_TO_RELAY)
+            // Se malha estiver ligada, também envia direto para entrega offline ultrarrápida
+            if (settings.enableNearbyMeshRelay) {
+                meshManager?.broadcastEnvelope(envelope, hopCount = 0)
+            }
         } else {
-            localStore.updateMessageStatus(messageId, MessageStatus.FAILED)
+            // Sem internet / relay indisponível: tenta entregar pela malha P2P local
+            val sentViaMesh = settings.enableNearbyMeshRelay &&
+                (meshManager?.broadcastEnvelope(envelope, hopCount = 0) == true)
+            if (sentViaMesh) {
+                localStore.removeFromOutgoingQueue(envelope.envelopeId)
+                localStore.updateMessageStatus(messageId, MessageStatus.SENT_TO_RELAY)
+            } else {
+                localStore.updateMessageStatus(messageId, MessageStatus.FAILED)
+            }
         }
     }
 
@@ -238,82 +261,91 @@ class AppContainer(
 
         val ackIds = mutableListOf<String>()
         for (envelope in pending) {
-            val senderRemote = relayClient.lookupAccount(envelope.senderUserId).getOrNull()
-            val allConversations = localStore.conversations.first()
-            val existingByIdOrHandle = allConversations.firstOrNull {
-                it.peer.id == envelope.senderUserId ||
-                    (senderRemote != null && it.peer.handle.equals(senderRemote.user.handle, ignoreCase = true)) ||
-                    (senderRemote != null && it.id == senderRemote.user.id)
-            }
-            val senderUser = senderRemote?.user
-                ?: existingByIdOrHandle?.peer
-                ?: User(
-                    id = envelope.senderUserId,
-                    displayName = "Contato",
-                    handle = envelope.senderUserId.take(10),
-                    publicKeyFingerprint = "",
-                    isOnline = true
-                )
-
-            val conversationId = existingByIdOrHandle?.id ?: senderUser.id
-            if (existingByIdOrHandle == null) {
-                localStore.upsertConversation(
-                    Conversation(
-                        id = conversationId,
-                        peer = senderUser,
-                        lastMessagePreview = "",
-                        lastMessageTimestampMillis = envelope.createdAtMillis,
-                        isEncrypted = true
-                    )
-                )
-            } else if (existingByIdOrHandle.peer.displayName == "Contato" && senderRemote != null) {
-                localStore.upsertConversation(existingByIdOrHandle.copy(peer = senderRemote.user))
-            }
-
-            val rawDecrypted = runCatching {
-                cryptoEngine.decrypt(
-                    recipientIdentity = identity,
-                    senderPublicKeyBase64 = senderRemote?.keyBundle?.identityPublicKeyBase64.orEmpty(),
-                    payload = EncryptedPayload(
-                        protocolVersion = envelope.protocolVersion,
-                        ciphertextBase64 = envelope.ciphertextBase64
-                    )
-                )
-            }.getOrElse { "[Não foi possível decifrar — chave incompatível]" }
-
-            val (decryptedBody, incomingExpiresAt) = parseIncomingTtl(rawDecrypted)
-
-            localStore.saveMessage(
-                Message(
-                    id = envelope.envelopeId,
-                    conversationId = conversationId,
-                    senderId = envelope.senderUserId,
-                    recipientId = identity.userId,
-                    body = decryptedBody,
-                    timestampMillis = envelope.createdAtMillis,
-                    status = MessageStatus.DELIVERED,
-                    isFromMe = false,
-                    expiresAtMillis = incomingExpiresAt
-                )
-            )
-            if (!isAppInForeground || activeConversationId != conversationId) {
-                val notifPreview = when {
-                    decryptedBody.startsWith("__CM_IMG__:") -> "📷 Enviou uma foto"
-                    decryptedBody.startsWith("__CM_AUD__:") -> "🎤 Enviou um áudio"
-                    else -> decryptedBody
-                }
-                onIncomingMessageNotification?.invoke(
-                    conversationId,
-                    senderUser.displayName,
-                    notifPreview
-                )
-            }
+            processIncomingEnvelope(identity, envelope, viaMesh = false)
             ackIds.add(envelope.envelopeId)
         }
 
         val settings = localStore.settings.first()
         if (settings.autoDeleteRelayAfterDelivery && ackIds.isNotEmpty()) {
             relayClient.acknowledgeDeliveredFor(identity.userId, ackIds)
+        }
+    }
+
+    private suspend fun processIncomingEnvelope(
+        identity: DeviceIdentity,
+        envelope: EncryptedEnvelope,
+        viaMesh: Boolean
+    ) {
+        val senderRemote = relayClient.lookupAccount(envelope.senderUserId).getOrNull()
+        val allConversations = localStore.conversations.first()
+        val existingByIdOrHandle = allConversations.firstOrNull {
+            it.peer.id == envelope.senderUserId ||
+                (senderRemote != null && it.peer.handle.equals(senderRemote.user.handle, ignoreCase = true)) ||
+                (senderRemote != null && it.id == senderRemote.user.id)
+        }
+        val senderUser = senderRemote?.user
+            ?: existingByIdOrHandle?.peer
+            ?: User(
+                id = envelope.senderUserId,
+                displayName = "Contato",
+                handle = envelope.senderUserId.take(10),
+                publicKeyFingerprint = "",
+                isOnline = true
+            )
+
+        val conversationId = existingByIdOrHandle?.id ?: senderUser.id
+        if (existingByIdOrHandle == null) {
+            localStore.upsertConversation(
+                Conversation(
+                    id = conversationId,
+                    peer = senderUser,
+                    lastMessagePreview = "",
+                    lastMessageTimestampMillis = envelope.createdAtMillis,
+                    isEncrypted = true
+                )
+            )
+        } else if (existingByIdOrHandle.peer.displayName == "Contato" && senderRemote != null) {
+            localStore.upsertConversation(existingByIdOrHandle.copy(peer = senderRemote.user))
+        }
+
+        val rawDecrypted = runCatching {
+            cryptoEngine.decrypt(
+                recipientIdentity = identity,
+                senderPublicKeyBase64 = senderRemote?.keyBundle?.identityPublicKeyBase64.orEmpty(),
+                payload = EncryptedPayload(
+                    protocolVersion = envelope.protocolVersion,
+                    ciphertextBase64 = envelope.ciphertextBase64
+                )
+            )
+        }.getOrElse { "[Não foi possível decifrar — chave incompatível]" }
+
+        val (decryptedBody, incomingExpiresAt) = parseIncomingTtl(rawDecrypted)
+
+        localStore.saveMessage(
+            Message(
+                id = envelope.envelopeId,
+                conversationId = conversationId,
+                senderId = envelope.senderUserId,
+                recipientId = identity.userId,
+                body = decryptedBody,
+                timestampMillis = envelope.createdAtMillis,
+                status = MessageStatus.DELIVERED,
+                isFromMe = false,
+                viaMeshRelay = viaMesh,
+                expiresAtMillis = incomingExpiresAt
+            )
+        )
+        if (!isAppInForeground || activeConversationId != conversationId) {
+            val notifPreview = when {
+                decryptedBody.startsWith("__CM_IMG__:") -> "📷 Enviou uma foto"
+                decryptedBody.startsWith("__CM_AUD__:") -> "🎤 Enviou um áudio"
+                else -> decryptedBody
+            }
+            onIncomingMessageNotification?.invoke(
+                conversationId,
+                senderUser.displayName,
+                notifPreview
+            )
         }
     }
 
